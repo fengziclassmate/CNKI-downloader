@@ -1,0 +1,21 @@
+# field	query	source
+keyword	夜间灯光 土地利用效率
+keyword	夜间灯光 城市活力
+keyword	夜间灯光 空间活力
+keyword	不透水面 开发强度
+keyword	不透水面 土地利用
+keyword	ISA 城市扩张 建设用地
+keyword	NDVI 城市生态 评价
+keyword	地表温度 城市热岛 指标
+keyword	LST 城市热岛 遥感
+keyword	POI 功能混合 城市活力
+keyword	POI 土地利用 识别
+keyword	人口流动 城市活力
+keyword	手机信令 城市活力
+keyword	熵值 功能混合 POI
+keyword	多源数据 低效用地 识别
+keyword	遥感 低效用地 识别
+keyword	建设用地 低效 识别 多源数据
+keyword	土地利用效率 遥感 指标
+keyword	城市体检 遥感 指标
+keyword	空间失配 夜间灯光 建设用地

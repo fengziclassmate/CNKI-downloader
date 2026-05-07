@@ -1,0 +1,73 @@
+# Python / runtime cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments and local config
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+env/
+
+# CNKI browser profile: contains login cookies, local storage, cache, sessions
+browser_profile/
+
+# Downloaded literature and converted files
+*.pdf
+*.caj
+*.kdh
+*.nh
+*.download
+*.part
+*.crdownload
+
+# Runtime state and debug artifacts
+download_state.json
+*.conversion_failed.json
+kg_browser_runs/
+kg_retrieval_runs/
+kg_retrieval_test/
+_browser_runs/
+_downloads/
+_verification/
+no_download_links_*.html
+no_download_links_*.png
+search_not_ready*.html
+search_not_ready*.png
+download_failed_*.html
+download_failed_*.png
+verification_*.html
+verification_*.png
+*.log
+pdf.tmp
+pdf_toc.pdf
+
+# Local output folders if the output root is moved inside this repo
+data/
+CNKI_AKG/
+gov_knowledge/
+market_knowledge/
+citizen_knowledge/
+
+# Third-party GUI/binary tool bundles. Keep install instructions instead.
+tools/
+*.exe
+*.dll
+*.so
+*.dylib
+*.qm
+*.zip
+*.rar
+*.7z
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
