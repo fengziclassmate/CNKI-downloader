@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import time
+import unicodedata
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 from urllib.parse import urljoin
@@ -51,8 +52,19 @@ JOBS = {
 }
 
 
+def normalize_cnki_text(value: str) -> str:
+    text = unicodedata.normalize("NFKC", str(value or ""))
+    text = "".join(ch for ch in text if unicodedata.category(ch) not in {"Cf", "Cc", "Cs"})
+    text = re.sub(r"\s+", "", text)
+    text = text.replace("—", "-").replace("–", "-").replace("－", "-")
+    text = text.replace("：", ":").replace("；", ";").replace("，", ",")
+    return text.lower()
+
+
 def sanitize_filename(name: str) -> str:
-    cleaned = re.sub(r'[\\/:*?"<>|]', "", name).strip()
+    stem = "".join(ch for ch in unicodedata.normalize("NFKC", str(name or "")) if unicodedata.category(ch) not in {"Cf", "Cc", "Cs"})
+    cleaned = re.sub(r'[\\/:*?"<>|]', "", stem).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
     return cleaned or "query"
 
 
@@ -181,21 +193,92 @@ def done_files_from_state(state: Dict[str, object]) -> List[Path]:
     return files
 
 
+def find_existing_literature(title: str, pdfs: List[Path], cajs: List[Path]) -> Optional[Path]:
+    normalized_title = normalize_cnki_text(title)
+    if not normalized_title:
+        return None
+    for file_path in pdfs:
+        stem = normalize_cnki_text(file_path.stem)
+        if normalized_title in stem or stem in normalized_title:
+            return file_path
+    for file_path in cajs:
+        stem = normalize_cnki_text(file_path.stem)
+        if normalized_title in stem or stem in normalized_title:
+            return file_path
+    return None
+
+
+def find_state_record_by_title(state: Dict[str, object], title: str) -> Dict[str, object]:
+    normalized_title = normalize_cnki_text(title)
+    if not normalized_title:
+        return {}
+    for record in state_items(state).values():
+        if not isinstance(record, dict):
+            continue
+        if normalize_cnki_text(str(record.get("title", ""))) == normalized_title:
+            return record
+    return {}
+
+
 def is_query_complete(state: Dict[str, object], retry_failed: bool) -> bool:
     if state.get("query_status") not in {"complete", "limit_reached"}:
         return False
     return len(retryable_state_records(state, retry_failed=retry_failed)) == 0
 
 
+def resume_start_page_from_state(state: Dict[str, object], retry_failed: bool) -> int:
+    pages = []
+    for record in state_items(state).values():
+        status = record.get("status")
+        if status == "done":
+            continue
+        if status == "failed" and not retry_failed:
+            continue
+        try:
+            page_number = int(record.get("page") or 0)
+        except Exception:
+            page_number = 0
+        if page_number > 0:
+            pages.append(page_number)
+    if pages:
+        return max(1, min(pages))
+    try:
+        return max(1, int(state.get("last_completed_page") or 0) + 1)
+    except Exception:
+        return 1
+
+
 def build_link_key(href: Optional[str], title: str, index: int) -> str:
+    normalized_title = normalize_cnki_text(title)
+    if normalized_title:
+        return f"title:{normalized_title}"
     if href:
         return href
-    return f"{index}:{title}"
+    return f"index:{index}"
 
 
 async def wait_for_user(message: str) -> str:
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, input, message)
+
+
+async def safe_cancel_tasks(tasks: Iterable[asyncio.Task]) -> None:
+    pending = [task for task in tasks if task and not task.done()]
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
+async def first_successful_task_result(tasks: Iterable[asyncio.Task]):
+    for task in tasks:
+        if task.cancelled():
+            continue
+        try:
+            return task.result()
+        except Exception:
+            continue
+    return None
 
 
 async def first_visible_locator(page, selectors: Iterable[str]):
@@ -441,17 +524,17 @@ async def save_verification_snapshot(page) -> None:
         pass
 
 
-async def ensure_not_verification(page) -> None:
+async def ensure_not_verification(page, force_prompt: bool = False) -> bool:
     global VERIFICATION_GLOBAL_CONFIRM_UNTIL
     if page.is_closed():
-        return
-    if time.monotonic() < VERIFICATION_GLOBAL_CONFIRM_UNTIL:
-        return
+        return False
+    if not force_prompt and time.monotonic() < VERIFICATION_GLOBAL_CONFIRM_UNTIL:
+        return False
     page_key = id(page)
-    if time.monotonic() < VERIFICATION_CONFIRM_UNTIL.get(page_key, 0):
-        return
+    if not force_prompt and time.monotonic() < VERIFICATION_CONFIRM_UNTIL.get(page_key, 0):
+        return False
     if not await is_verification_page(page):
-        return
+        return False
 
     print("\nCNKI opened a security verification page or a page that looks like verification.")
     print("Complete or inspect it in the browser. When you decide it is finished or should be skipped, press Enter here to continue.")
@@ -464,10 +547,7 @@ async def ensure_not_verification(page) -> None:
     confirmed_until = time.monotonic() + MANUAL_VERIFICATION_GRACE_SECONDS
     VERIFICATION_CONFIRM_UNTIL[page_key] = confirmed_until
     VERIFICATION_GLOBAL_CONFIRM_UNTIL = confirmed_until
-    print("Manual confirmation received. Continue retrieval...")
-    if VERIFICATION_COOLDOWN_SECONDS > 0:
-        print(f"Cooling down for {VERIFICATION_COOLDOWN_SECONDS} seconds after manual confirmation...")
-        await asyncio.sleep(VERIFICATION_COOLDOWN_SECONDS)
+    return True
 
 
 async def ensure_context_not_verification(context, preferred_page=None) -> None:
@@ -675,9 +755,100 @@ async def goto_next_result_page(page) -> bool:
         return False
 
 
+async def click_result_page_number(page, target_page: int) -> bool:
+    page_info = await get_result_page_info(page)
+    current_page = int(page_info.get("current", 1) or 1)
+    best_locator = None
+    best_page = 0
+
+    anchors = page.locator("a[data-curpage]")
+    try:
+        count = await anchors.count()
+    except Exception:
+        count = 0
+
+    for idx in range(count):
+        anchor = anchors.nth(idx)
+        try:
+            value = await anchor.get_attribute("data-curpage")
+            if not value or not value.isdigit():
+                continue
+            page_number = int(value)
+            if page_number <= current_page or page_number > target_page:
+                continue
+            if not await anchor.is_visible(timeout=500):
+                continue
+            if page_number > best_page:
+                best_page = page_number
+                best_locator = anchor
+        except Exception:
+            continue
+
+    if best_locator is None:
+        return False
+
+    await best_locator.scroll_into_view_if_needed(timeout=5000)
+    await best_locator.click()
+    try:
+        await page.wait_for_load_state("domcontentloaded", timeout=15000)
+    except Exception:
+        pass
+    await ensure_not_verification(page)
+
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        info = await get_result_page_info(page)
+        if int(info.get("current", 1) or 1) >= best_page:
+            await wait_for_result_ready(page, timeout_ms=30000)
+            return True
+        await page.wait_for_timeout(1000)
+
+    print(f"Result page jump did not load after clicking page {current_page} -> {best_page}.")
+    return False
+
+
+async def goto_resume_result_page(page, target_page: int) -> bool:
+    if target_page <= 1:
+        return True
+
+    await wait_for_result_ready(page, timeout_ms=30000)
+    page_info = await get_result_page_info(page)
+    current_page = int(page_info.get("current", 1) or 1)
+    total_pages = int(page_info.get("total_pages", 1) or 1)
+    if total_pages > 0:
+        target_page = min(target_page, total_pages)
+    if current_page >= target_page:
+        return True
+
+    print(f"Resume page-level progress: jump from result page {current_page} to {target_page}.")
+    seen_pages = set()
+    while current_page < target_page:
+        if current_page in seen_pages:
+            print(f"Resume page jump stopped because page {current_page} repeated.")
+            return False
+        seen_pages.add(current_page)
+
+        moved = await click_result_page_number(page, target_page)
+        if not moved:
+            moved = await goto_next_result_page(page)
+        if not moved:
+            print(f"Resume page jump failed before page {target_page}; continue from current page {current_page}.")
+            return False
+
+        page_info = await get_result_page_info(page)
+        current_page = int(page_info.get("current", current_page) or current_page)
+        if current_page >= target_page:
+            print(f"Resume page-level progress reached result page {current_page}.")
+            return True
+
+    return True
+
+
 async def save_download(download, target_dir: Path, fallback_name: str) -> Path:
     filename = sanitize_filename(download.suggested_filename or fallback_name)
     target = target_dir / filename
+    if target.exists():
+        return target
     await download.save_as(str(target))
     return target
 
@@ -748,7 +919,7 @@ async def try_download_link(page, link, query_dir: Path, file_type: str, index: 
     if direct:
         return direct
 
-    for attempt in range(2):
+    for attempt in range(1):
         download_task = asyncio.create_task(page.wait_for_event("download", timeout=60000))
         popup_task = asyncio.create_task(page.context.wait_for_event("page", timeout=15000))
         try:
@@ -758,55 +929,54 @@ async def try_download_link(page, link, query_dir: Path, file_type: str, index: 
                 timeout=60000,
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            for task in pending:
-                task.cancel()
+            await safe_cancel_tasks(pending)
 
             if download_task in done and not download_task.cancelled():
-                download = download_task.result()
+                download = await first_successful_task_result([download_task])
+                if download is None:
+                    return None
                 target = await save_download(download, query_dir, fallback_name)
                 await close_extra_pages(page.context, page)
                 return target
 
             if popup_task in done and not popup_task.cancelled():
-                popup = popup_task.result()
+                popup = await first_successful_task_result([popup_task])
+                if popup is None:
+                    return None
                 try:
                     await popup.wait_for_load_state("domcontentloaded", timeout=8000)
                 except Exception:
                     pass
-                if await is_unwanted_search_popup(popup):
-                    print(f"Close CNKI search popup opened by item {index}; mark this item failed and continue.")
-                    await popup.close()
-                    await close_extra_pages(page.context, page)
-                    return None
-                if await is_stalled_security_page(popup):
-                    print(f"Close stalled CNKI popup opened by item {index}; mark this item failed and continue.")
-                    await popup.close()
-                    await close_extra_pages(page.context, page)
-                    return None
-                await ensure_not_verification(popup)
-                if await is_unwanted_search_popup(popup):
-                    print(f"Close CNKI search popup opened by item {index}; mark this item failed and continue.")
-                    await popup.close()
-                    await close_extra_pages(page.context, page)
-                    return None
-                popup_links = await collect_download_links(popup, file_type=file_type, limit=1)
-                if popup_links:
-                    try:
-                        async with popup.expect_download(timeout=60000) as download_info:
-                            await popup_links[0].click()
-                        download = await download_info.value
-                        target = await save_download(download, query_dir, fallback_name)
-                        await popup.close()
-                        await close_extra_pages(page.context, page)
-                        return target
-                    finally:
-                        if not popup.is_closed():
+
+                popup_download_tasks = [
+                    asyncio.create_task(page.wait_for_event("download", timeout=VERIFICATION_MAX_WAIT_SECONDS * 1000)),
+                    asyncio.create_task(popup.wait_for_event("download", timeout=VERIFICATION_MAX_WAIT_SECONDS * 1000)),
+                ]
+                try:
+                    await popup.bring_to_front()
+                except Exception:
+                    pass
+                print(f"Download item {index} opened a CNKI popup. It will stay open for manual handling.")
+                print("Complete any puzzle/slider in the popup. Press Enter after each attempt. Close the popup yourself only if you want to skip this item.")
+                while not popup.is_closed():
+                    await wait_for_user("Press Enter after handling this CNKI download popup...")
+                    done_after_popup, pending_after_popup = await asyncio.wait(
+                        popup_download_tasks,
+                        timeout=8000,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if done_after_popup:
+                        await safe_cancel_tasks(pending_after_popup)
+                        download = await first_successful_task_result(done_after_popup)
+                        if download is not None:
+                            target = await save_download(download, query_dir, fallback_name)
                             await popup.close()
-                direct = await request_download_from_href(popup, popup.url, query_dir, fallback_name)
-                await popup.close()
-                if direct:
-                    await close_extra_pages(page.context, page)
-                    return direct
+                            await close_extra_pages(page.context, page)
+                            return target
+                    print(f"No download captured for item {index} yet. Continue handling the popup, or close it to skip this item.")
+                await safe_cancel_tasks(popup_download_tasks)
+                await close_extra_pages(page.context, page)
+                return None
 
             direct = await request_download_from_href(page, href, query_dir, fallback_name)
             if direct:
@@ -816,15 +986,13 @@ async def try_download_link(page, link, query_dir: Path, file_type: str, index: 
             await ensure_not_verification(page)
             await close_extra_pages(page.context, page)
             if attempt == 0:
-                print(f"Retrying download item {index} after page check...")
+                print(f"Click fallback did not finish item {index}; skip without retry to avoid repeated CNKI verification.")
+            await safe_cancel_tasks((download_task, popup_task))
         except Exception as exc:
-            for task in (download_task, popup_task):
-                if not task.done():
-                    task.cancel()
+            await safe_cancel_tasks((download_task, popup_task))
             await ensure_not_verification(page)
             await close_extra_pages(page.context, page)
-            if attempt == 1:
-                print(f"Download failed for item {index}: {exc}")
+            print(f"Download failed for item {index}: {exc}")
 
     await save_debug_snapshot(page, query_dir, f"download_failed_{index}")
     return None
@@ -1092,6 +1260,13 @@ async def download_query(
         print(f"Search result page did not become ready for query '{query}'. Debug saved to {query_dir}.")
         return []
 
+    resume_page = resume_start_page_from_state(state, retry_failed=retry_failed)
+    if resume_page > 1:
+        state["resume_target_page"] = resume_page
+        state["updated_at"] = now_text()
+        write_json(state_file, state)
+        await goto_resume_result_page(page, resume_page)
+
     downloaded: List[Path] = []
     seen_pages = set()
     while True:
@@ -1137,22 +1312,32 @@ async def download_query(
             key = str(item["key"])
             title = str(item["title"])
             index = int(item["index"])
-            record = state["items"].get(key, {})
+            record = state["items"].get(key, {}) or find_state_record_by_title(state, title)
             existing_file = record.get("file")
             if record.get("status") == "done" and existing_file and Path(existing_file).exists():
                 print(f"Resume skip done: {title}")
+                state["items"][key] = {
+                    **record,
+                    "title": title,
+                    "href": item.get("href") or record.get("href"),
+                    "status": "done",
+                    "file": existing_file,
+                    "error": "",
+                    "page": current_page,
+                    "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                }
+                state["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                write_json(state_file, state)
                 downloaded.append(Path(existing_file))
                 continue
-            matched_existing = next((pdf for pdf in existing_pdfs if title and title in pdf.stem), None)
-            if matched_existing is None:
-                matched_existing = next((caj for caj in existing_cajs if title and title in caj.stem), None)
-                if matched_existing and caj2pdf_exe.exists() and mutool_exe.exists():
-                    matched_existing = convert_caj_file(
-                        matched_existing,
-                        caj2pdf_exe,
-                        mutool_exe,
-                        retry_failed=retry_conversion_failed,
-                    ) or matched_existing
+            matched_existing = find_existing_literature(title, existing_pdfs, existing_cajs)
+            if matched_existing and matched_existing.suffix.lower() == ".caj" and caj2pdf_exe.exists() and mutool_exe.exists():
+                matched_existing = convert_caj_file(
+                    matched_existing,
+                    caj2pdf_exe,
+                    mutool_exe,
+                    retry_failed=retry_conversion_failed,
+                ) or matched_existing
             if matched_existing:
                 state["items"][key] = {
                     **record,
@@ -1276,9 +1461,18 @@ async def run(args) -> int:
     global VERIFICATION_POLL_SECONDS, VERIFICATION_COOLDOWN_SECONDS, VERIFICATION_MAX_WAIT_SECONDS
     args.limit = normalize_limit(args.limit, default=5, maximum=0, label="limit")
     args.max_queries = normalize_limit(args.max_queries, default=0, maximum=0, label="max_queries")
-    args.direct_concurrency = normalize_limit(args.direct_concurrency, default=3, maximum=5, label="direct_concurrency")
-    if args.direct_concurrency == 0:
-        args.direct_concurrency = 1
+    requested_direct_concurrency = normalize_limit(
+        args.direct_concurrency,
+        default=1,
+        maximum=5,
+        label="direct_concurrency",
+    )
+    if requested_direct_concurrency != 1:
+        print(
+            f"Direct download concurrency {requested_direct_concurrency} is disabled "
+            "for manual-verification mode; using 1."
+        )
+    args.direct_concurrency = 1
     VERIFICATION_POLL_SECONDS = max(1, args.verification_poll_seconds)
     VERIFICATION_COOLDOWN_SECONDS = max(0, args.verification_cooldown_seconds)
     VERIFICATION_MAX_WAIT_SECONDS = max(30, args.verification_max_wait_seconds)

@@ -5,24 +5,24 @@ set "SCRIPT_DIR=%~dp0"
 set "PY_SCRIPT=%SCRIPT_DIR%cnki_browser_pipeline.py"
 set "PYTHON_EXE=D:\Anaconda\python.exe"
 
-set "JOBS=Gov,Market,Citizen"
+set "JOBS=Market,Citizen"
 REM 0 means all result pages for every query.
 set "LIMIT=0"
 REM 0 means all query terms in every agent group.
 set "MAX_QUERIES=0"
 set "FILE_TYPE=pdf"
-REM Keep this low. 1 is safest for CNKI slider verification; raise to 2-3 only if stable.
+REM Keep this at 1 for complete downloads with manual CNKI verification.
 set "DIRECT_CONCURRENCY=1"
 REM When slider verification appears, the script checks every N seconds after you solve it manually.
 set "VERIFICATION_POLL_SECONDS=5"
-REM Wait a little after manual verification to reduce repeated verification.
-set "VERIFICATION_COOLDOWN_SECONDS=20"
+REM Manual verification continues immediately after you press Enter.
+set "VERIFICATION_COOLDOWN_SECONDS=0"
 REM Avoid blocking forever if verification detection is wrong or the page does not recover.
 set "VERIFICATION_MAX_WAIT_SECONDS=600"
 REM One-time migration only. Set to 1 if you are sure old download_state.json queries were already fully scanned.
 set "ASSUME_EXISTING_STATES_COMPLETE=0"
 REM Set to 1 only when you want completed queries with failed saved items to reopen result pages.
-set "REOPEN_COMPLETE_QUERIES=0"
+set "REOPEN_COMPLETE_QUERIES=1"
 REM Set to 1 to make this CNKI browser ignore system HTTP/SOCKS proxy.
 set "NO_PROXY_FOR_CNKI=1"
 set "EXTRA_ARGS="
